@@ -53,11 +53,54 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install cross toolchain
+      # Do NOT use Ubuntu's gcc-arm-linux-gnueabihf / libc6-dev-armhf-cross
+      # for linking: Ubuntu armhf is ARMv7 (NEON, Thumb-2, VFPv3), and its
+      # crt/libc objects leak v7 attributes (and instructions) into the
+      # binary even with -C target-cpu=arm1176jzf-s, segfaulting on Pi 1.
+      # zig cc provides its own libc/crt compiled for the exact -mcpu.
+      - name: Install zig
+        if: steps.ver.outputs.exists == 'false'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install qemu and armhf runtime libs (smoke test only)
         if: steps.ver.outputs.exists == 'false'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          sudo apt-get install -y --no-install-recommends qemu-user libc6-armhf-cross
+
+      - name: Create armv6 compiler wrappers
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/armv6-bin"
+          # The wrapper strips any --target/-march/-mcpu/-mfpu/-mfloat-abi
+          # coming from build scripts (cc crate passes --target=<rust triple>,
+          # which zig cannot parse; aws-lc etc. may add -march=armv7-a) and
+          # forces arm1176jzf-s last so it always wins.
+          for tool in cc c++; do
+            cat > "$RUNNER_TEMP/armv6-bin/zig-$tool-armv6" <<EOF
+          #!/bin/sh
+          n=\$#
+          i=0
+          while [ \$i -lt \$n ]; do
+            a="\$1"; shift
+            case "\$a" in
+              --target=*|-march=*|-mcpu=*|-mfpu=*|-mfloat-abi=*|-mthumb|-marm) ;;
+              *) set -- "\$@" "\$a" ;;
+            esac
+            i=\$((i+1))
+          done
+          exec zig $tool -target arm-linux-gnueabihf.2.36 "\$@" -mcpu=arm1176jzf_s -mfpu=vfp -mfloat-abi=hard
+          EOF
+            chmod +x "$RUNNER_TEMP/armv6-bin/zig-$tool-armv6"
+          done
+          printf '#!/bin/sh\nexec zig ar "$@"\n' > "$RUNNER_TEMP/armv6-bin/zig-ar-armv6"
+          printf '#!/bin/sh\nexec zig ranlib "$@"\n' > "$RUNNER_TEMP/armv6-bin/zig-ranlib-armv6"
+          chmod +x "$RUNNER_TEMP/armv6-bin/zig-ar-armv6" "$RUNNER_TEMP/armv6-bin/zig-ranlib-armv6"
+          echo "$RUNNER_TEMP/armv6-bin" >> "$GITHUB_PATH"
+          ls -l "$RUNNER_TEMP/armv6-bin"
 
       - name: Install Rust target
         if: steps.ver.outputs.exists == 'false'
@@ -88,28 +131,51 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             topgrade-src/target
-          key: cargo-armv6-${{ steps.ver.outputs.tag }}-${{ hashFiles('topgrade-src/Cargo.lock') }}
-          restore-keys: cargo-armv6-
+          # v2: never restore the pre-zig cache, it contains ARMv7 objects.
+          key: cargo-armv6-zig-v2-${{ steps.ver.outputs.tag }}-${{ hashFiles('topgrade-src/Cargo.lock') }}
+          restore-keys: cargo-armv6-zig-v2-
 
       - name: Cross-compile for armv6
         if: steps.ver.outputs.exists == 'false'
         working-directory: topgrade-src
         env:
-          CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
-          CC_arm_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER: zig-cc-armv6
+          CC_arm_unknown_linux_gnueabihf: zig-cc-armv6
+          CXX_arm_unknown_linux_gnueabihf: zig-c++-armv6
+          AR_arm_unknown_linux_gnueabihf: zig-ar-armv6
+          RANLIB_arm_unknown_linux_gnueabihf: zig-ranlib-armv6
           CFLAGS_arm_unknown_linux_gnueabihf: -march=armv6zk -mfpu=vfp -mfloat-abi=hard
+          CXXFLAGS_arm_unknown_linux_gnueabihf: -march=armv6zk -mfpu=vfp -mfloat-abi=hard
           RUSTFLAGS: -C target-cpu=arm1176jzf-s
         run: cargo build --release --locked --target arm-unknown-linux-gnueabihf
+
+      - name: Verify ARMv6 attributes and qemu smoke test
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          bin=topgrade-src/target/arm-unknown-linux-gnueabihf/release/topgrade
+          file "$bin"
+          readelf -A "$bin" | tee attrs.txt
+          if grep -Eq 'Tag_CPU_arch: v[789]|NEON|Thumb-2|VFPv[34]' attrs.txt; then
+            echo "::error::Binary contains ARMv7+ attributes, refusing to publish"
+            exit 1
+          fi
+          grep -Eq 'Tag_CPU_arch: v6' attrs.txt || {
+            echo "::error::Tag_CPU_arch is not v6, refusing to publish"
+            exit 1
+          }
+          qemu-arm -cpu arm1176 -L /usr/arm-linux-gnueabihf "$bin" --version
 
       - name: Package binary
         if: steps.ver.outputs.exists == 'false'
         run: |
           set -euo pipefail
           bin=topgrade-src/target/arm-unknown-linux-gnueabihf/release/topgrade
-          file "$bin"
-          arm-linux-gnueabihf-strip -o topgrade-armv6 "$bin"
+          zig objcopy --strip-all "$bin" topgrade-armv6
           chmod +x topgrade-armv6
           file topgrade-armv6
+          readelf -A topgrade-armv6
+          qemu-arm -cpu arm1176 -L /usr/arm-linux-gnueabihf ./topgrade-armv6 --version
           ls -lh topgrade-armv6
           sha256sum topgrade-armv6 > topgrade-armv6.sha256
           cat topgrade-armv6.sha256
@@ -130,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.ver.outputs.tag }}"
-          notes="Topgrade $tag cross-compiled for Raspberry Pi 1 / Pi Zero (armv6l, hard-float, target-cpu=arm1176jzf-s).
+          notes="Topgrade $tag cross-compiled for Raspberry Pi 1 / Pi Zero (armv6l, hard-float, arm1176jzf-s, linked with zig cc against an armv6 libc; verified ARMv6 ELF attributes and qemu-arm -cpu arm1176 smoke test in CI).
 
           Upstream: https://github.com/topgrade-rs/topgrade/releases/tag/$tag
 
@@ -143,9 +209,11 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" topgrade-armv6 topgrade-armv6.sha256 \
               --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes "$notes" --latest
           else
             gh release create "$tag" topgrade-armv6 topgrade-armv6.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --title "topgrade $tag (armv6)" \
-              --notes "$notes"
+              --notes "$notes" \
+              --latest
           fi
