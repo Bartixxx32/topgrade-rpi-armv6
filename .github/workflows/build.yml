@@ -71,6 +71,15 @@ jobs:
           git clone --depth 1 --branch "${{ steps.ver.outputs.tag }}" \
             https://github.com/topgrade-rs/topgrade.git topgrade-src
 
+      - name: Install Rust target for upstream toolchain
+        if: steps.ver.outputs.exists == 'false'
+        working-directory: topgrade-src
+        # Upstream pins a toolchain in rust-toolchain.toml, so the target
+        # must be added for that toolchain, not for stable.
+        run: |
+          rustup show
+          rustup target add arm-unknown-linux-gnueabihf
+
       - name: Cache Cargo
         if: steps.ver.outputs.exists == 'false'
         uses: actions/cache@v4
