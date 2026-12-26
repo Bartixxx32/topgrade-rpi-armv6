@@ -29,6 +29,21 @@ sha256sum -c topgrade-armv6.sha256
 Note: the sha256 file expects the binary to be named `topgrade-armv6`
 in the current directory.
 
+## Important: disable self-update
+
+This is an unofficial armv6 build. Topgrade's built-in self-update would
+replace it with an upstream binary (armv7/aarch64), which will not run on
+a Pi 1 / Zero (it segfaults). Before the first run, add to
+`~/.config/topgrade.toml`:
+
+```toml
+[misc]
+no_self_update = true
+disable = ["restarts", "firmware", "tailscale"]
+```
+
+Update by downloading a newer release from this repository instead.
+
 ## Notes
 
 - Target: Raspberry Pi 1 Model B/B+ and Pi Zero, Raspbian/Raspberry Pi OS
