@@ -1,0 +1,142 @@
+name: Build topgrade for armv6
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream topgrade tag (empty = latest release)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild even if the release already exists"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-armv6
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Resolve upstream version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            tag="$INPUT_VERSION"
+          else
+            tag=$(gh api repos/topgrade-rs/topgrade/releases/latest --jq .tag_name)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream tag: $tag"
+          if [ "${FORCE:-false}" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $tag already exists, skipping build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install cross toolchain
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+
+      - name: Install Rust target
+        if: steps.ver.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm-unknown-linux-gnueabihf
+
+      - name: Clone upstream topgrade
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          git clone --depth 1 --branch "${{ steps.ver.outputs.tag }}" \
+            https://github.com/topgrade-rs/topgrade.git topgrade-src
+
+      - name: Cache Cargo
+        if: steps.ver.outputs.exists == 'false'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            topgrade-src/target
+          key: cargo-armv6-${{ steps.ver.outputs.tag }}-${{ hashFiles('topgrade-src/Cargo.lock') }}
+          restore-keys: cargo-armv6-
+
+      - name: Cross-compile for armv6
+        if: steps.ver.outputs.exists == 'false'
+        working-directory: topgrade-src
+        env:
+          CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          CC_arm_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
+          CFLAGS_arm_unknown_linux_gnueabihf: -march=armv6zk -mfpu=vfp -mfloat-abi=hard
+          RUSTFLAGS: -C target-cpu=arm1176jzf-s
+        run: cargo build --release --locked --target arm-unknown-linux-gnueabihf
+
+      - name: Package binary
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          bin=topgrade-src/target/arm-unknown-linux-gnueabihf/release/topgrade
+          file "$bin"
+          arm-linux-gnueabihf-strip -o topgrade-armv6 "$bin"
+          chmod +x topgrade-armv6
+          file topgrade-armv6
+          ls -lh topgrade-armv6
+          sha256sum topgrade-armv6 > topgrade-armv6.sha256
+          cat topgrade-armv6.sha256
+
+      - name: Upload artifact
+        if: steps.ver.outputs.exists == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: topgrade-armv6-${{ steps.ver.outputs.tag }}
+          path: |
+            topgrade-armv6
+            topgrade-armv6.sha256
+
+      - name: Publish release
+        if: steps.ver.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          notes="Topgrade $tag cross-compiled for Raspberry Pi 1 / Pi Zero (armv6l, hard-float, target-cpu=arm1176jzf-s).
+
+          Upstream: https://github.com/topgrade-rs/topgrade/releases/tag/$tag
+
+          Install:
+          \`\`\`sh
+          curl -fsSL -o topgrade https://github.com/$GITHUB_REPOSITORY/releases/latest/download/topgrade-armv6
+          chmod +x topgrade
+          sudo install -m 0755 topgrade /usr/local/bin/topgrade
+          \`\`\`"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" topgrade-armv6 topgrade-armv6.sha256 \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" topgrade-armv6 topgrade-armv6.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "topgrade $tag (armv6)" \
+              --notes "$notes"
+          fi
