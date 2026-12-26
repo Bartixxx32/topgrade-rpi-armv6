@@ -64,11 +64,30 @@ jobs:
         with:
           version: 0.14.1
 
-      - name: Install qemu and armhf runtime libs (smoke test only)
+      - name: Install qemu and Raspbian armv6 runtime (smoke test only)
         if: steps.ver.outputs.exists == 'false'
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user libc6-armhf-cross
+          sudo apt-get install -y --no-install-recommends qemu-user
+          # Ubuntu armhf glibc is ARMv7 and crashes under qemu -cpu arm1176
+          # before main() even runs, so the smoke test must use Raspbian's
+          # armv6 libc/libgcc as the qemu sysroot.
+          sysroot="$RUNNER_TEMP/armv6-sysroot"
+          mkdir -p "$sysroot"
+          base=http://raspbian.raspberrypi.com/raspbian/pool/main/g
+          libc=$(curl -fsSL "$base/glibc/" | grep -oE 'libc6_[^"]*_armhf\.deb' | sort -V | tail -1)
+          libgcc=$(curl -fsSL "$base/gcc-14/" | grep -oE 'libgcc-s1_[^"]*_armhf\.deb' | sort -V | tail -1)
+          echo "Raspbian runtime: $libc $libgcc"
+          curl -fsSL -o "$RUNNER_TEMP/$libc" "$base/glibc/$libc"
+          curl -fsSL -o "$RUNNER_TEMP/$libgcc" "$base/gcc-14/$libgcc"
+          dpkg-deb -x "$RUNNER_TEMP/$libc" "$sysroot"
+          dpkg-deb -x "$RUNNER_TEMP/$libgcc" "$sysroot"
+          mkdir -p "$sysroot/lib"
+          ln -sf ../usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 \
+            "$sysroot/lib/ld-linux-armhf.so.3"
+          ls -l "$sysroot/lib/ld-linux-armhf.so.3" \
+            "$sysroot/usr/lib/arm-linux-gnueabihf/libc.so.6"
 
       - name: Create armv6 compiler wrappers
         if: steps.ver.outputs.exists == 'false'
@@ -164,7 +183,7 @@ jobs:
             echo "::error::Tag_CPU_arch is not v6, refusing to publish"
             exit 1
           }
-          qemu-arm -cpu arm1176 -L /usr/arm-linux-gnueabihf "$bin" --version
+          qemu-arm -cpu arm1176 -L "$RUNNER_TEMP/armv6-sysroot" "$bin" --version
 
       - name: Package binary
         if: steps.ver.outputs.exists == 'false'
@@ -175,7 +194,7 @@ jobs:
           chmod +x topgrade-armv6
           file topgrade-armv6
           readelf -A topgrade-armv6
-          qemu-arm -cpu arm1176 -L /usr/arm-linux-gnueabihf ./topgrade-armv6 --version
+          qemu-arm -cpu arm1176 -L "$RUNNER_TEMP/armv6-sysroot" ./topgrade-armv6 --version
           ls -lh topgrade-armv6
           sha256sum topgrade-armv6 > topgrade-armv6.sha256
           cat topgrade-armv6.sha256
